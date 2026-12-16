@@ -24,6 +24,11 @@ defmodule Yuai.Host do
   def send_user_event(pid, node_id, event, payload \\ nil) do
     GenServer.call(pid, {:user_event, node_id, to_string(event), payload})
   end
+
+  def push_stream_delta(pid, demand_id, op \\ "delta", value) do
+    GenServer.call(pid, {:push_stream_delta, to_string(demand_id), to_string(op), value})
+  end
+
   def set_target(pid, target), do: GenServer.call(pid, {:set_target, target})
 
   @impl true
@@ -143,6 +148,24 @@ defmodule Yuai.Host do
       {:ok, batch} ->
         resolve_batch(vm, sources, batch)
         {:reply, :ok, state}
+
+      err ->
+        {:reply, err, state}
+    end
+  end
+
+  def handle_call({:push_stream_delta, demand_id, op, value}, _from, %{vm: vm, sources: sources} = state) do
+    payload = %{
+      "type" => "stream_delta",
+      "demand_id" => demand_id,
+      "op" => op,
+      "value" => value
+    }
+
+    case Native.vm_dispatch(vm, JSON.encode!(payload)) do
+      {:ok, batch} ->
+        resolve_batch(vm, sources, batch)
+        {:reply, {:ok, Yuai.format_sse_frame(payload)}, state}
 
       err ->
         {:reply, err, state}

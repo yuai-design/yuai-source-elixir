@@ -116,5 +116,20 @@ defmodule YuaiSourceTest do
              %{"type" => "command_result", "command_id" => 9, "ok" => true, "value" => "Hi Wire"},
              %{"type" => "data_result", "demand_id" => "d-1", "ok" => true, "value" => "Hi Wire Client"}
            ]
+
+    # Real-time push streaming: push_stream_delta/4 and format_sse_frame/1
+    assert {:ok, sse} = Yuai.Host.push_stream_delta(host, "d-1", "append", %{"msg" => "live"})
+    assert String.starts_with?(sse, "event: yuai\ndata: ")
+    assert String.ends_with?(sse, "\n\n")
+    json_body = sse |> String.replace_prefix("event: yuai\ndata: ", "") |> String.replace_suffix("\n\n", "")
+    assert JSON.decode!(json_body) == %{
+             "type" => "stream_delta",
+             "demand_id" => "d-1",
+             "op" => "append",
+             "value" => %{"msg" => "live"}
+           }
+
+    inv_sse = Yuai.format_sse_frame(%{"type" => "invalidate", "demands" => ["d-1"]})
+    assert inv_sse == "event: yuai\ndata: #{JSON.encode!(%{"type" => "invalidate", "demands" => ["d-1"]})}\n\n"
   end
 end
