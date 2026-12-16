@@ -74,5 +74,47 @@ defmodule YuaiSourceTest do
     assert {:ok, signed} = Yuai.sign_snapshot(snap, "secret-key")
     assert {:ok, verified} = Yuai.verify_snapshot(signed, "secret-key")
     assert verified == snap
+
+    assert {:ok, env} = Yuai.Host.handoff(host, "secret-key", "/assets/app.ybc", "/_yuai/bridge")
+    assert env["version"] == 1
+    assert env["bundle_url"] == "/assets/app.ybc"
+    assert env["bridge_url"] == "/_yuai/bridge"
+    assert env["mode"] == "hydrate"
+    assert {:ok, decoded_signed} = Base.decode64(env["snapshot"])
+    assert {:ok, ^snap} = Yuai.verify_snapshot(decoded_signed, "secret-key")
+
+    bridge_res =
+      Yuai.Host.handle_bridge_batch(host, %{
+        "requests" => [
+          %{
+            "op" => "subscribe",
+            "demand_id" => "d-1",
+            "source" => "Greeter",
+            "query" => "greeting",
+            "args" => %{"name" => "Client"}
+          },
+          %{
+            "op" => "command",
+            "command_id" => 9,
+            "source" => "Greeter",
+            "command" => "rename",
+            "args" => %{"next" => "Wire"}
+          },
+          %{
+            "op" => "refresh",
+            "demand_id" => "d-1",
+            "source" => "Greeter",
+            "query" => "greeting",
+            "args" => %{"name" => "Client"}
+          },
+          %{"op" => "unsubscribe", "demand_id" => "d-1"}
+        ]
+      })
+
+    assert bridge_res["responses"] == [
+             %{"type" => "data_result", "demand_id" => "d-1", "ok" => true, "value" => "Hi BEAM Client"},
+             %{"type" => "command_result", "command_id" => 9, "ok" => true, "value" => "Hi Wire"},
+             %{"type" => "data_result", "demand_id" => "d-1", "ok" => true, "value" => "Hi Wire Client"}
+           ]
   end
 end
