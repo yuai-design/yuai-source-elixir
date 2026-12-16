@@ -1,0 +1,138 @@
+defmodule Yuai.Host do
+  @moduledoc """
+  OTP `GenServer` driving a Yuai bytecode VM against Elixir `Yuai.Source` bindings.
+  """
+
+  use GenServer
+  alias Yuai.Native
+
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, opts)
+  end
+
+  def tree_snapshot(pid), do: GenServer.call(pid, :tree_snapshot)
+  def snapshot(pid), do: GenServer.call(pid, :snapshot)
+  def send_user_event(pid, node_id, event, payload \\ nil) do
+    GenServer.call(pid, {:user_event, node_id, to_string(event), payload})
+  end
+  def set_target(pid, target), do: GenServer.call(pid, {:set_target, target})
+
+  @impl true
+  def init(opts) do
+    bundle = Keyword.fetch!(opts, :bundle)
+    sources = Keyword.get(opts, :sources, %{}) |> Map.new(fn {k, v} -> {to_string(k), v} end)
+    route = Keyword.get(opts, :route, %{"path" => "/", "params" => %{}})
+    target = Keyword.get(opts, :target, Yuai.default_web_target())
+
+    case Native.vm_init_with_target(bundle, JSON.encode!(route), JSON.encode!(target)) do
+      {:ok, vm, batch_json} ->
+        resolve_batch(vm, sources, batch_json)
+        {:ok, %{vm: vm, sources: sources}}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_call(:tree_snapshot, _from, %{vm: vm} = state) do
+    case Native.vm_tree_json(vm) do
+      {:ok, raw} -> {:reply, {:ok, JSON.decode!(raw)}, state}
+      err -> {:reply, err, state}
+    end
+  end
+
+  def handle_call(:snapshot, _from, %{vm: vm} = state) do
+    {:reply, Native.vm_snapshot(vm), state}
+  end
+
+  def handle_call({:user_event, node_id, event, payload}, _from, %{vm: vm, sources: sources} = state) do
+    msg = JSON.encode!(%{"type" => "user_event", "node_id" => node_id, "event" => event, "payload" => payload})
+    case Native.vm_dispatch(vm, msg) do
+      {:ok, batch} ->
+        resolve_batch(vm, sources, batch)
+        {:reply, :ok, state}
+
+      err ->
+        {:reply, err, state}
+    end
+  end
+
+  def handle_call({:set_target, target}, _from, %{vm: vm, sources: sources} = state) do
+    case Native.vm_set_target(vm, JSON.encode!(target)) do
+      {:ok, batch} ->
+        resolve_batch(vm, sources, batch)
+        {:reply, :ok, state}
+
+      err ->
+        {:reply, err, state}
+    end
+  end
+
+  defp resolve_batch(_vm, _sources, ""), do: :ok
+  defp resolve_batch(vm, sources, batch_json), do: do_resolve(vm, sources, batch_json, 8)
+
+  defp do_resolve(_vm, _sources, _json, 0), do: :ok
+  defp do_resolve(vm, sources, batch_json, rounds_left) do
+    case JSON.decode(batch_json) do
+      {:ok, batch} when is_map(batch) ->
+        next_after_cmds =
+          Enum.reduce(Map.get(batch, "commands", []), "", fn cmd, _acc ->
+            src = Map.get(sources, cmd["source"])
+            fun = src && Map.get(src.commands, cmd["command"])
+            {ok, val} = invoke_handler(fun, cmd["args"] || %{}, "Unbound command #{cmd["source"]}.#{cmd["command"]}")
+            msg = JSON.encode!(%{"type" => "command_result", "command_id" => cmd["command_id"], "ok" => ok, "value" => val})
+            case Native.vm_dispatch(vm, msg) do
+              {:ok, b} -> b
+              _ -> ""
+            end
+          end)
+
+        next_after_demands =
+          Enum.reduce(Map.get(batch, "demands", []), next_after_cmds, fn d, acc ->
+            if d["op"] in ["subscribe", "refresh"] do
+              src = Map.get(sources, d["source"])
+              fun =
+                cond do
+                  is_nil(src) -> nil
+                  d["kind"] == "stream" -> Map.get(src.streams, d["query"]) || Map.get(src.queries, d["query"])
+                  true -> Map.get(src.queries, d["query"])
+                end
+
+              if fun do
+                {ok, val} = invoke_handler(fun, d["args"] || %{}, "Unbound query")
+                msg = JSON.encode!(%{"type" => "data_result", "demand_id" => d["demand_id"], "ok" => ok, "value" => val})
+                case Native.vm_dispatch(vm, msg) do
+                  {:ok, b} -> b
+                  _ -> acc
+                end
+              else
+                acc
+              end
+            else
+              acc
+            end
+          end)
+
+        if next_after_demands != "" do
+          do_resolve(vm, sources, next_after_demands, rounds_left - 1)
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp invoke_handler(nil, _args, missing_msg), do: {false, missing_msg}
+  defp invoke_handler(fun, args, _missing_msg) do
+    case fun.(args) do
+      {:ok, v} -> {true, v}
+      {:error, reason} -> {false, to_string(reason)}
+      v -> {true, v}
+    end
+  rescue
+    e -> {false, Exception.message(e)}
+  end
+end
