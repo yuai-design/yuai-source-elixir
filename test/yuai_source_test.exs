@@ -22,6 +22,7 @@ defmodule YuaiSourceTest do
 
   test "end-to-end Elixir GenServer host, bound command invalidation, and snapshot signing" do
     src = """
+    use generic.*
     source Greeter {
       query greeting(name: String) : String
       command rename(next: String) : Result(String, String) invalidates [greeting]
